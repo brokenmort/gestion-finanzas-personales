@@ -1,57 +1,73 @@
 # ======================================
-# Python
+# PYTHON
 # ======================================
 __pycache__/
 *.py[cod]
 *$py.class
 
-# Entorno virtual
+# ======================================
+# ENTORNOS VIRTUALES
+# ======================================
 venv/
 env/
 .venv/
-Lib/
-Scripts/
-pyvenv.cfg
+/Lib/
+/Scripts/
+/Include/
+/pyvenv.cfg
 
 # ======================================
-# Archivos de configuración locales
+# BASES DE DATOS LOCALES
+# ======================================
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# ======================================
+# VARIABLES DE ENTORNO
+# ======================================
+.env
+.env.*
+*.env
+
+# Plantillas de configuración
+!.env.example
+!.env.sample
+!.env.template
+
+# ======================================
+# ARCHIVOS TEMPORALES Y LOGS
 # ======================================
 *.log
-*.pot
-*.pyc
-*.pyo
-*.pyd
-*.sqlite3
-db.sqlite3
+*.tmp
 .DS_Store
 Thumbs.db
 
-# Variables de entorno
-.env
-*.env
-
 # ======================================
-# Django
+# DJANGO
 # ======================================
-# Archivos de migración compilados
-*/migrations/*.pyc
-*/migrations/*.pyo
-
-# Archivos estáticos generados
 staticfiles/
 media/
 
 # ======================================
-# IDEs y editores
+# PRUEBAS Y COBERTURA
+# ======================================
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ======================================
+# HERRAMIENTAS DE CALIDAD DE CÓDIGO
+# ======================================
+.ruff_cache/
+.mypy_cache/
+
+# ======================================
+# IDEs Y EDITORES
 # ======================================
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# ======================================
-# Heroku / despliegue
-# ======================================
-# Collectstatic genera estos archivos en Heroku
-/static/
-/staticfiles/
