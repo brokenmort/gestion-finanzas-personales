@@ -39,6 +39,9 @@ urlpatterns = [
 
     # raíz -> docs
     path("", SpectacularSwaggerView.as_view(url_name="schema"), name="root"),
+
+    # Routers de la app Cartera
+    path("api/", include("cartera.api.router")),
 ]
 
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

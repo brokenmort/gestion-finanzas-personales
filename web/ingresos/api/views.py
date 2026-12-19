@@ -1,197 +1,297 @@
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django_filters.rest_framework import DjangoFilterBackend
+
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.permissions import IsAuthenticated
-from django_filters.rest_framework import DjangoFilterBackend
-from django.utils.decorators import method_decorator
-from drf_yasg.utils import swagger_auto_schema
-from drf_yasg import openapi
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework import status
-from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
-from ingresos.models import IngresosFijos, IngresosExtra, IngresoPago
+from drf_spectacular.utils import (
+    extend_schema,
+    extend_schema_view,
+    OpenApiResponse,
+)
+
+from ingresos.models import IngresosFijos, IngresosExtra
+
 from ingresos.api.serializers import (
     IngresosFijosSerializer,
     IngresosExtraSerializer,
     IngresoPagoSerializer,
 )
 
-# ============================================================
-# VIEWSET: Ingresos Fijos
-# ============================================================
-# CRUD completo sobre IngresosFijos.
-# Incluye endpoints adicionales para consultar, registrar
-# y eliminar pagos asociados a un ingreso fijo.
+from cartera.models import MovimientoCartera
 
-@method_decorator(
-    name="list",
-    decorator=swagger_auto_schema(
-        tags=["Ingresos"],
-        operation_summary="Listar ingresos fijos",
-        responses={200: IngresosFijosSerializer(many=True)},
-    ),
+from cartera.services import (
+    registrar_entrada,
+    revertir_entrada,
+    ajustar_entrada,
+    validar_monto,
 )
-@method_decorator(
-    name="create",
-    decorator=swagger_auto_schema(
+
+from cartera.exceptions import (
+    ErrorCartera,
+    SaldoInsuficiente,
+    CarteraNoInicializada,
+    ConflictoCartera,
+)
+
+
+# ============================================================
+# CONFIGURACIÓN DE RESPUESTAS DE ERRORES FINANCIEROS
+# ============================================================
+
+def respuesta_error_cartera(error):
+
+    if isinstance(
+        error,
+        (
+            SaldoInsuficiente,
+            CarteraNoInicializada,
+            ConflictoCartera
+        )
+    ):
+
+        codigo = status.HTTP_409_CONFLICT
+
+    else:
+
+        codigo = status.HTTP_400_BAD_REQUEST
+
+    return Response(
+        {"detail": str(error)},
+        status=codigo
+    )
+
+
+# ============================================================
+# VIEWSET: INGRESOS FIJOS
+# ============================================================
+
+@extend_schema_view(
+    list=extend_schema(
         tags=["Ingresos"],
-        operation_summary="Crear ingreso fijo",
-        request_body=openapi.Schema(
-            type=openapi.TYPE_OBJECT,
-            required=["name", "reason", "quantity", "period"],
-            properties={
-                "name": openapi.Schema(
-                    type=openapi.TYPE_STRING,
-                    example="Salario"
-                ),
-                "reason": openapi.Schema(
-                    type=openapi.TYPE_STRING,
-                    example="Pago mensual"
-                ),
-                "quantity": openapi.Schema(
-                    type=openapi.TYPE_STRING,
-                    example="1000.00"
-                ),
-                "period": openapi.Schema(
-                    type=openapi.TYPE_STRING,
-                    example="Mensual"
-                ),
-            },
-        ),
+        summary="Listar ingresos fijos"
+    ),
+    create=extend_schema(
+        tags=["Ingresos"],
+        summary="Crear ingreso fijo"
+    ),
+    retrieve=extend_schema(
+        tags=["Ingresos"],
+        summary="Consultar ingreso fijo"
+    ),
+    update=extend_schema(
+        tags=["Ingresos"],
+        summary="Actualizar ingreso fijo"
+    ),
+    partial_update=extend_schema(
+        tags=["Ingresos"],
+        summary="Actualizar parcialmente ingreso fijo"
+    ),
+    destroy=extend_schema(
+        tags=["Ingresos"],
+        summary="Eliminar ingreso fijo"
     ),
 )
 class IngresosFijosApiViewSet(ModelViewSet):
 
-    # Serializer utilizado para los ingresos fijos.
     serializer_class = IngresosFijosSerializer
-
-    # Solo permite el acceso a usuarios autenticados.
     permission_classes = [IsAuthenticated]
 
-    # Habilita el filtrado de registros.
     filter_backends = [DjangoFilterBackend]
 
-    # Campos disponibles para realizar filtros.
-    filterset_fields = ["name", "quantity", "period"]
+    filterset_fields = [
+        "name",
+        "quantity",
+        "period"
+    ]
 
     # ========================================================
-    # QUERYSET: INGRESOS DEL USUARIO AUTENTICADO
+    # CONSULTAR INGRESOS DEL USUARIO AUTENTICADO
     # ========================================================
 
     def get_queryset(self):
 
-        # Obtiene el usuario que realiza la petición.
-        user = getattr(self.request, "user", None)
+        user = getattr(
+            self.request,
+            "user",
+            None
+        )
 
-        # Si no existe un usuario autenticado,
-        # devuelve un queryset vacío.
         if not user or not user.is_authenticated:
             return IngresosFijos.objects.none()
 
-        # Retorna exclusivamente los ingresos del usuario,
-        # ordenados del más reciente al más antiguo por ID.
         return IngresosFijos.objects.filter(
             owner=user
         ).order_by("-id")
 
     # ========================================================
-    # CREACIÓN DE UN INGRESO FIJO
+    # OBTENER INGRESO PARA OPERACIONES FINANCIERAS
+    # ========================================================
+
+    def _obtener_ingreso_bloqueado(self, pk):
+
+        ingreso = get_object_or_404(
+            self.get_queryset().select_for_update(),
+            pk=pk
+        )
+
+        self.check_object_permissions(
+            self.request,
+            ingreso
+        )
+
+        return ingreso
+
+    # ========================================================
+    # CREAR INGRESO FIJO
+    # No modifica el saldo disponible.
     # ========================================================
 
     def perform_create(self, serializer):
 
-        # Asigna automáticamente el usuario autenticado
-        # como propietario del nuevo ingreso fijo.
-        serializer.save(owner=self.request.user)
+        serializer.save(
+            owner=self.request.user
+        )
 
     # ========================================================
-    # ENDPOINT EXTRA: CONSULTAR Y REGISTRAR PAGOS
+    # CONSULTAR Y REGISTRAR COBROS
+    #
     # GET  /api/IngresosFijos/{id}/pagos/
     # POST /api/IngresosFijos/{id}/pagos/
     # ========================================================
 
+    @extend_schema(
+        methods=["GET"],
+        tags=["Ingresos"],
+        summary="Consultar cobros de un ingreso fijo",
+        responses={
+            200: IngresoPagoSerializer(many=True)
+        }
+    )
+    @extend_schema(
+        methods=["POST"],
+        tags=["Ingresos"],
+        summary="Registrar cobro de un ingreso fijo",
+        request=IngresoPagoSerializer,
+        responses={
+            201: IngresoPagoSerializer,
+            409: OpenApiResponse(
+                description="Conflicto con el estado de la cartera"
+            )
+        }
+    )
     @action(
         detail=True,
         methods=["get", "post"],
-        url_path="pagos"
+        url_path="pagos",
+        serializer_class=IngresoPagoSerializer,
+        pagination_class=None
     )
     def pagos(self, request, pk=None):
 
-        # Obtiene el ingreso fijo solicitado,
-        # respetando el queryset del usuario autenticado.
-        ingreso = self.get_object()
+        # ====================================================
+        # GET: CONSULTAR HISTORIAL DE COBROS
+        # ====================================================
 
-        # ----------------------------------------------------
-        # GET: Consultar todos los pagos del ingreso fijo
-        # ----------------------------------------------------
+        if request.method in ("GET", "HEAD"):
 
-        if request.method == "GET":
+            ingreso = self.get_object()
 
-            # Obtiene todos los pagos asociados al ingreso,
-            # ordenados por fecha descendente.
-            pagos = ingreso.pagos.all().order_by("-date")
+            pagos = ingreso.pagos.all().order_by(
+                "-date",
+                "-id"
+            )
 
-            # Convierte los registros de la base de datos
-            # en datos serializables.
-            serializer = IngresoPagoSerializer(
+            serializer = self.get_serializer(
                 pagos,
                 many=True
             )
 
-            # Devuelve los pagos en formato JSON.
-            return Response(serializer.data)
-
-        # ----------------------------------------------------
-        # POST: Registrar un nuevo pago
-        # ----------------------------------------------------
-
-        if request.method == "POST":
-
-            # Recibe los datos enviados desde el frontend.
-            serializer = IngresoPagoSerializer(
-                data=request.data
+            return Response(
+                serializer.data,
+                status=status.HTTP_200_OK
             )
 
-            # Valida los datos recibidos.
-            if serializer.is_valid():
+        # ====================================================
+        # POST: REGISTRAR COBRO Y ACTUALIZAR CARTERA
+        # ====================================================
 
-                # Guarda el pago y lo asocia al ingreso fijo.
-                serializer.save(ingreso_fijo=ingreso)
+        try:
 
-                # Devuelve HTTP 201: registro creado.
-                return Response(
-                    serializer.data,
-                    status=status.HTTP_201_CREATED
+            with transaction.atomic():
+
+                # Obtener el ingreso fijo del usuario.
+                ingreso = self._obtener_ingreso_bloqueado(pk)
+
+                # Contexto necesario para el serializer.
+                context = self.get_serializer_context()
+                context["ingreso_fijo"] = ingreso
+
+                serializer = self.get_serializer(
+                    data=request.data,
+                    context=context
                 )
 
-            # Si existen errores de validación,
-            # devuelve HTTP 400 con sus detalles.
-            return Response(
-                serializer.errors,
-                status=status.HTTP_400_BAD_REQUEST
-            )
+                serializer.is_valid(
+                    raise_exception=True
+                )
+
+                # Guardar el importe real recibido y el
+                # importe esperado como referencia histórica.
+                pago = serializer.save(
+                    ingreso_fijo=ingreso,
+                    expected_amount=ingreso.quantity
+                )
+
+                # Registrar la entrada de dinero en la cartera.
+                registrar_entrada(
+                    usuario=request.user,
+                    monto=pago.amount,
+                    tipo=MovimientoCartera.TipoMovimiento.INGRESO,
+                    descripcion=f"Cobro de {ingreso.name}",
+                    referencia_tipo="ingresos.IngresoPago",
+                    referencia_id=pago.id,
+                    fecha_efectiva=pago.date
+                )
+
+                resultado = serializer.data
+
+        except ErrorCartera as error:
+
+            return respuesta_error_cartera(error)
+
+        return Response(
+            resultado,
+            status=status.HTTP_201_CREATED
+        )
 
     # ========================================================
-    # ENDPOINT EXTRA: ELIMINAR UN PAGO
+    # ELIMINAR UN COBRO Y REVERTIR SU EFECTO FINANCIERO
+    #
     # DELETE /api/IngresosFijos/{id}/pagos/{pago_id}/
     # ========================================================
 
-    # Configuración de la documentación en Swagger.
-    @swagger_auto_schema(
-        method="delete",
+    @extend_schema(
         tags=["Ingresos"],
-        operation_summary="Eliminar pago de un ingreso fijo",
-        operation_description=(
-            "Elimina un pago específico asociado a un ingreso "
-            "fijo del usuario autenticado."
-        ),
+        summary="Eliminar cobro de un ingreso fijo",
         responses={
-            204: "Pago eliminado correctamente",
-            404: "Ingreso fijo o pago no encontrado",
-        },
+            204: OpenApiResponse(
+                description="Cobro eliminado correctamente"
+            ),
+            404: OpenApiResponse(
+                description="Ingreso o cobro no encontrado"
+            ),
+            409: OpenApiResponse(
+                description="Conflicto al revertir el cobro"
+            )
+        }
     )
-
-    # Genera un endpoint personalizado para eliminar pagos.
     @action(
         detail=True,
         methods=["delete"],
@@ -200,73 +300,346 @@ class IngresosFijosApiViewSet(ModelViewSet):
     )
     def eliminar_pago(self, request, pk=None, pago_id=None):
 
-        # Obtiene el ingreso fijo correspondiente.
-        # Garantiza que pertenezca al usuario autenticado.
-        ingreso = self.get_object()
+        try:
 
-        # Busca el pago exclusivamente entre los pagos
-        # relacionados con el ingreso fijo seleccionado.
-        #
-        # Si el pago no existe o pertenece a otro ingreso,
-        # devuelve automáticamente un error HTTP 404.
-        pago = get_object_or_404(
-            ingreso.pagos.all(),
-            pk=pago_id
-        )
+            with transaction.atomic():
 
-        # Elimina únicamente el pago seleccionado.
-        # El ingreso fijo permanece en la base de datos.
-        pago.delete()
+                # Obtener el ingreso fijo del usuario.
+                ingreso = self._obtener_ingreso_bloqueado(pk)
 
-        # Devuelve HTTP 204: eliminación satisfactoria
-        # sin contenido en la respuesta.
+                # Buscar exclusivamente el pago asociado
+                # al ingreso fijo seleccionado.
+                pago = get_object_or_404(
+                    ingreso.pagos.select_for_update(),
+                    pk=pago_id
+                )
+
+                # Revertir el movimiento original de la cartera.
+                # Si el saldo es insuficiente, se genera un error
+                # y la transacción completa se cancela.
+                revertir_entrada(
+                    usuario=request.user,
+                    referencia_tipo="ingresos.IngresoPago",
+                    referencia_id=pago.id,
+                    descripcion=f"Eliminación de cobro de {ingreso.name}"
+                )
+
+                # Eliminar únicamente el pago seleccionado.
+                # El ingreso fijo permanece en la base de datos.
+                pago.delete()
+
+        except ErrorCartera as error:
+
+            return respuesta_error_cartera(error)
+
         return Response(
             status=status.HTTP_204_NO_CONTENT
         )
-        
+
+    # ========================================================
+    # ELIMINAR INGRESO FIJO Y REVERTIR TODOS SUS COBROS
+    #
+    # DELETE /api/IngresosFijos/{id}/
+    # ========================================================
+
+    def destroy(self, request, *args, **kwargs):
+
+        try:
+
+            with transaction.atomic():
+
+                # Obtener el ingreso fijo del usuario.
+                ingreso = self._obtener_ingreso_bloqueado(
+                    kwargs["pk"]
+                )
+
+                # Obtener todos los pagos asociados.
+                pagos = ingreso.pagos.select_for_update().order_by(
+                    "id"
+                )
+
+                # Revertir todos los cobros contabilizados.
+                for pago in pagos:
+
+                    revertir_entrada(
+                        usuario=request.user,
+                        referencia_tipo="ingresos.IngresoPago",
+                        referencia_id=pago.id,
+                        descripcion=(
+                            f"Eliminación del ingreso fijo {ingreso.name}"
+                        )
+                    )
+
+                # Eliminar el ingreso fijo y sus pagos asociados.
+                ingreso.delete()
+
+        except ErrorCartera as error:
+
+            return respuesta_error_cartera(error)
+
+        return Response(
+            status=status.HTTP_204_NO_CONTENT
+        )
 
 
 # ============================================================
-# VIEWSET: Ingresos Extra
+# VIEWSET: INGRESOS EXTRAORDINARIOS
 # ============================================================
-# CRUD completo sobre IngresosExtra
-@method_decorator(
-    name="list",
-    decorator=swagger_auto_schema(
+
+@extend_schema_view(
+    list=extend_schema(
         tags=["Ingresos"],
-        operation_summary="Listar ingresos extra",
-        responses={200: IngresosExtraSerializer(many=True)},
+        summary="Listar ingresos extraordinarios"
     ),
-)
-@method_decorator(
-    name="create",
-    decorator=swagger_auto_schema(
+    create=extend_schema(
         tags=["Ingresos"],
-        operation_summary="Crear ingreso extra",
-        request_body=openapi.Schema(
-            type=openapi.TYPE_OBJECT,
-            required=["name", "reason", "quantity", "date"],
-            properties={
-                "name": openapi.Schema(type=openapi.TYPE_STRING, example="Freelance"),
-                "reason": openapi.Schema(type=openapi.TYPE_STRING, example="Proyecto web"),
-                "quantity": openapi.Schema(type=openapi.TYPE_STRING, example="250.50"),
-                "date": openapi.Schema(type=openapi.TYPE_STRING, example="2025-08-28"),
-            },
-        ),
+        summary="Crear ingreso extraordinario"
+    ),
+    retrieve=extend_schema(
+        tags=["Ingresos"],
+        summary="Consultar ingreso extraordinario"
+    ),
+    update=extend_schema(
+        tags=["Ingresos"],
+        summary="Actualizar ingreso extraordinario"
+    ),
+    partial_update=extend_schema(
+        tags=["Ingresos"],
+        summary="Actualizar parcialmente ingreso extraordinario"
+    ),
+    destroy=extend_schema(
+        tags=["Ingresos"],
+        summary="Eliminar ingreso extraordinario"
     ),
 )
 class IngresosExtraApiViewSet(ModelViewSet):
+
     serializer_class = IngresosExtraSerializer
     permission_classes = [IsAuthenticated]
+
     filter_backends = [DjangoFilterBackend]
-    filterset_fields = ["name", "quantity", "date"]
+
+    filterset_fields = [
+        "name",
+        "quantity",
+        "date"
+    ]
+
+    referencia_cartera = "ingresos.IngresosExtra"
+
+    # ========================================================
+    # CONSULTAR INGRESOS DEL USUARIO AUTENTICADO
+    # ========================================================
 
     def get_queryset(self):
-        # Retorna solo ingresos extra del usuario autenticado
-        user = getattr(self.request, "user", None)
+
+        user = getattr(
+            self.request,
+            "user",
+            None
+        )
+
         if not user or not user.is_authenticated:
+
             return IngresosExtra.objects.none()
-        return IngresosExtra.objects.filter(owner=user).order_by("-date", "-id")
+
+        return IngresosExtra.objects.filter(
+            owner=user
+        ).order_by("-date", "-id")
+
+    # ========================================================
+    # OBTENER INGRESO PARA OPERACIONES FINANCIERAS
+    # ========================================================
+
+    def _obtener_ingreso_bloqueado(self, pk):
+
+        ingreso = get_object_or_404(
+            self.get_queryset().select_for_update(),
+            pk=pk
+        )
+
+        self.check_object_permissions(
+            self.request,
+            ingreso
+        )
+
+        return ingreso
+
+    # ========================================================
+    # CREAR INGRESO EXTRAORDINARIO
+    #
+    # POST /api/IngresosExtra/
+    # ========================================================
+
+    def create(self, request, *args, **kwargs):
+
+        try:
+
+            with transaction.atomic():
+
+                return super().create(
+                    request,
+                    *args,
+                    **kwargs
+                )
+
+        except ErrorCartera as error:
+
+            return respuesta_error_cartera(error)
 
     def perform_create(self, serializer):
-        serializer.save(owner=self.request.user)
+
+        # Registrar el ingreso extraordinario.
+        ingreso = serializer.save(
+            owner=self.request.user
+        )
+
+        # Sumar el importe recibido a la cartera.
+        registrar_entrada(
+            usuario=self.request.user,
+            monto=ingreso.quantity,
+            tipo=MovimientoCartera.TipoMovimiento.INGRESO,
+            descripcion=f"Ingreso extraordinario: {ingreso.name}",
+            referencia_tipo=self.referencia_cartera,
+            referencia_id=ingreso.id,
+            fecha_efectiva=ingreso.date
+        )
+
+    # ========================================================
+    # ACTUALIZAR INGRESO EXTRAORDINARIO
+    #
+    # PUT   /api/IngresosExtra/{id}/
+    # PATCH /api/IngresosExtra/{id}/
+    # ========================================================
+
+    def update(self, request, *args, **kwargs):
+
+        try:
+
+            with transaction.atomic():
+
+                # Obtener el ingreso del usuario.
+                ingreso = self._obtener_ingreso_bloqueado(
+                    kwargs["pk"]
+                )
+
+                # Determinar si es una actualización parcial.
+                parcial = kwargs.get("partial", False)
+
+                serializer = self.get_serializer(
+                    ingreso,
+                    data=request.data,
+                    partial=parcial
+                )
+
+                serializer.is_valid(
+                    raise_exception=True
+                )
+
+                # Recuperar el nuevo importe.
+                monto_nuevo = serializer.validated_data.get(
+                    "quantity",
+                    ingreso.quantity
+                )
+
+                monto_nuevo = validar_monto(monto_nuevo)
+
+                # Recuperar la fecha.
+                fecha_nueva = serializer.validated_data.get(
+                    "date",
+                    ingreso.date
+                )
+
+                # No permitir ingresos efectivos futuros.
+                if fecha_nueva > timezone.localdate():
+
+                    raise ValidationError({
+                        "date": "La fecha no puede ser futura."
+                    })
+
+                # Comprobar si el ingreso está contabilizado.
+                contabilizado = MovimientoCartera.objects.filter(
+                    cartera__owner=request.user,
+                    tipo=MovimientoCartera.TipoMovimiento.INGRESO,
+                    referencia_tipo=self.referencia_cartera,
+                    referencia_id=ingreso.id
+                ).exists()
+
+                # Proteger la fecha del movimiento financiero
+                # original hasta implementar su corrección.
+                if contabilizado and fecha_nueva != ingreso.date:
+
+                    raise ValidationError({
+                        "date": (
+                            "No se puede modificar la fecha de "
+                            "un ingreso ya contabilizado."
+                        )
+                    })
+
+                # Si cambia el importe, ajustar únicamente
+                # la diferencia correspondiente.
+                if monto_nuevo != ingreso.quantity:
+
+                    ajustar_entrada(
+                        usuario=request.user,
+                        referencia_tipo=self.referencia_cartera,
+                        referencia_id=ingreso.id,
+                        monto_nuevo=monto_nuevo,
+                        descripcion=(
+                            f"Actualización de ingreso: {ingreso.name}"
+                        )
+                    )
+
+                # Guardar los cambios después del ajuste.
+                serializer.save(
+                    owner=request.user
+                )
+
+                resultado = serializer.data
+
+        except ErrorCartera as error:
+
+            return respuesta_error_cartera(error)
+
+        return Response(
+            resultado,
+            status=status.HTTP_200_OK
+        )
+
+    # ========================================================
+    # ELIMINAR INGRESO EXTRAORDINARIO
+    #
+    # DELETE /api/IngresosExtra/{id}/
+    # ========================================================
+
+    def destroy(self, request, *args, **kwargs):
+
+        try:
+
+            with transaction.atomic():
+
+                # Obtener únicamente el ingreso del usuario.
+                ingreso = self._obtener_ingreso_bloqueado(
+                    kwargs["pk"]
+                )
+
+                # Revertir el importe vigente del ingreso.
+                revertir_entrada(
+                    usuario=request.user,
+                    referencia_tipo=self.referencia_cartera,
+                    referencia_id=ingreso.id,
+                    descripcion=(
+                        f"Eliminación de ingreso: {ingreso.name}"
+                    )
+                )
+
+                # Eliminar el registro.
+                ingreso.delete()
+
+        except ErrorCartera as error:
+
+            return respuesta_error_cartera(error)
+
+        return Response(
+            status=status.HTTP_204_NO_CONTENT
+        )

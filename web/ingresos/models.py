@@ -50,20 +50,52 @@ class IngresosExtra(models.Model):
 
 # Esto permitirá guardar múltiples pagos por cada ingreso fijo.
 class IngresoPago(models.Model):
+
+    # Ingreso fijo al que pertenece el cobro.
     ingreso_fijo = models.ForeignKey(
-        'IngresosFijos',
-        related_name='pagos',
+        "IngresosFijos",
+        related_name="pagos",
         on_delete=models.CASCADE
     )
+
+    # Fecha efectiva del cobro.
     date = models.DateField()
-    amount = models.DecimalField(max_digits=10, decimal_places=2)
-    novelty = models.IntegerField(default=0)  # Campo adicional para novedades
-    novelty_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)  # Monto de la novedad
-    novelty_reason = models.TextField(default='')  # Razón de la novedad
+
+    # Importe esperado en el momento del cobro.
+    expected_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2
+    )
+
+    # Cantidad realmente recibida.
+    amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2
+    )
+
+    # Motivo de la diferencia respecto al importe esperado.
+    novelty_reason = models.TextField(
+        blank=True,
+        default=""
+    )
+
+    # Calcular la diferencia sin almacenarla en la BD.
+    @property
+    def difference(self):
+        return self.amount - self.expected_amount
+
+    # Determinar automáticamente si existe una novedad.
+    @property
+    def has_novelty(self):
+        return self.difference != 0
 
     class Meta:
         verbose_name_plural = "Pagos de Ingresos"
 
     def __str__(self):
-        return f"Pago {self.amount} el {self.date} para {self.ingreso_fijo.name}"
+        return (
+            f"Pago {self.amount} el {self.date} "
+            f"para {self.ingreso_fijo.name}"
+        )
+
     
